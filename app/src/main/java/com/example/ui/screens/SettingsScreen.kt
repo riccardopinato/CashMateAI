@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
 import android.widget.Toast
+import android.os.ParcelFileDescriptor
+import androidx.lifecycle.ViewModel
+import kotlinx.coroutines.CoroutineStart
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -50,6 +53,41 @@ import com.example.ui.theme.*
 import com.example.ui.viewmodel.FinanceViewModel
 import java.util.Locale
 
+// Main-thread only. Retained across configuration changes, never in a Bundle.
+internal class VaultPickerState : ViewModel() {
+    var busy by mutableStateOf(false)
+        private set
+    private var pendingExport: VaultExport? = null
+    private var pendingPassword: CharArray? = null
+
+    fun begin(): Boolean {
+        if (busy) return false
+        busy = true
+        return true
+    }
+    fun awaitExport(value: VaultExport) { pendingExport = value }
+    fun awaitImport(value: CharArray) { pendingPassword = value }
+    fun takeExport(cancelled: Boolean): VaultExport? {
+        val value = pendingExport ?: return null
+        pendingExport = null
+        if (cancelled) { finish(); return null }
+        return value
+    }
+    fun takeImport(cancelled: Boolean): CharArray? {
+        val value = pendingPassword ?: return null
+        if (cancelled) { finish(); return null }
+        pendingPassword = null
+        return value
+    }
+    fun finish() {
+        pendingExport = null
+        pendingPassword?.fill('\u0000')
+        pendingPassword = null
+        busy = false
+    }
+    override fun onCleared() = finish()
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -84,50 +122,49 @@ fun SettingsScreen(
     val vault = remember(vaultContext) { LocalVaultBackup(AppDatabase.getDatabase(vaultContext)) }
     var vaultMode by remember { mutableStateOf<String?>(null) }
     var vaultPassword by remember { mutableStateOf("") }
-    var vaultPendingPassphrase by remember { mutableStateOf<CharArray?>(null) }
-    var pendingExport by remember { mutableStateOf<VaultExport?>(null) }
-    var vaultBusy by remember { mutableStateOf(false) }
+    val picker = androidx.lifecycle.viewmodel.compose.viewModel<VaultPickerState>()
     val vaultExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
-        val prepared = pendingExport
-        pendingExport = null
-        if (uri == null || prepared == null) {
-            vaultBusy = false
-            if (uri != null) {
-                Toast.makeText(vaultContext, "Backup interrotto: ripeti l’esportazione.", Toast.LENGTH_LONG).show()
-            }
-        } else {
-            vaultScope.launch {
+        val prepared = picker.takeExport(uri == null)
+        if (uri != null && prepared == null) {
+            Toast.makeText(vaultContext, "Backup interrotto: ripeti l’esportazione.", Toast.LENGTH_LONG).show()
+        } else if (uri != null && prepared != null) {
+            vaultScope.launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
                     withContext(Dispatchers.IO) {
                         val resolver = vaultContext.contentResolver
-                        prepared.writeNew(
-                            read = { resolver.openInputStream(uri) },
-                            write = { resolver.openOutputStream(uri, "w") }
-                        )
+                        prepared.writeNew({ resolver.openInputStream(uri) }) { write ->
+                            val fd = requireNotNull(resolver.openFileDescriptor(uri, "rw"))
+                            fd.use {
+                                val stream = ParcelFileDescriptor.AutoCloseOutputStream(fd)
+                                try {
+                                    write(stream.channel)
+                                } catch (e: Exception) {
+                                    // Signal an abort if supported. Never delete or truncate the URI.
+                                    runCatching { fd.closeWithError("Backup write failed") }
+                                    throw e
+                                } finally { stream.close() }
+                            }
+                        }
                     }
                     Toast.makeText(vaultContext, "Backup locale cifrato salvato. Conserva la password.", Toast.LENGTH_LONG).show()
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: Exception) {
-                    Toast.makeText(vaultContext, e.message ?: "Esportazione non riuscita", Toast.LENGTH_LONG).show()
-                } finally {
-                    vaultBusy = false
-                }
+                } catch (_: Exception) {
+                    Toast.makeText(vaultContext, "Backup non verificato: usa un nuovo file locale. Il documento potrebbe essere incompleto.", Toast.LENGTH_LONG).show()
+                } finally { picker.finish() }
             }
         }
     }
     val vaultImportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        val password = vaultPendingPassphrase
-        vaultPendingPassphrase = null
-        if (uri == null || password == null) {
-            password?.fill('\u0000')
-        } else {
-            vaultBusy = true
-            vaultScope.launch {
+        val password = picker.takeImport(uri == null)
+        if (uri != null && password == null) {
+            Toast.makeText(vaultContext, "Ripristino interrotto: ripeti la selezione.", Toast.LENGTH_LONG).show()
+        } else if (uri != null && password != null) {
+            vaultScope.launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
                     val summary = withContext(Dispatchers.IO) {
                         val bytes = requireNotNull(vaultContext.contentResolver.openInputStream(uri)) {
@@ -138,11 +175,13 @@ fun SettingsScreen(
                     Toast.makeText(vaultContext,
                         "Ripristinati ${summary.accounts} conti e ${summary.transactions} movimenti. Riavvia l'app per ricaricare tutte le schermate.",
                         Toast.LENGTH_LONG).show()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    Toast.makeText(vaultContext, e.message ?: "Ripristino annullato senza modificare i dati", Toast.LENGTH_LONG).show()
+                    Toast.makeText(vaultContext, e.message ?: "Ripristino interrotto", Toast.LENGTH_LONG).show()
                 } finally {
                     password.fill('\u0000')
-                    vaultBusy = false
+                    picker.finish()
                 }
             }
         }
@@ -170,30 +209,34 @@ fun SettingsScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = !vaultBusy && vaultPassword.length >= 12,
+                    enabled = !picker.busy && vaultPassword.length >= 12,
                     onClick = {
+                        if (!picker.begin()) return@Button
                         val password = vaultPassword.toCharArray()
                         vaultPassword = ""
                         vaultMode = null
                         if (isExport) {
-                            vaultBusy = true
-                            vaultScope.launch {
+                            vaultScope.launch(start = CoroutineStart.UNDISPATCHED) {
                                 try {
                                     VaultExport.prepare(password, vault::exportEncrypted) { prepared ->
-                                        pendingExport = prepared
+                                        picker.awaitExport(prepared)
                                         vaultExportLauncher.launch("CashMateAI-Backup.cmbackup")
                                     }
                                 } catch (e: Exception) {
-                                    pendingExport = null
-                                    vaultBusy = false
+                                    picker.finish()
                                     if (e is CancellationException) throw e
                                     Toast.makeText(vaultContext, e.message ?: "Esportazione non riuscita", Toast.LENGTH_LONG).show()
                                 }
                             }
                         } else {
-                            vaultPendingPassphrase?.fill('\u0000')
-                            vaultPendingPassphrase = password
-                            vaultImportLauncher.launch(arrayOf("*/*"))
+                            picker.awaitImport(password)
+                            try {
+                                vaultImportLauncher.launch(arrayOf("*/*"))
+                            } catch (e: Exception) {
+                                picker.finish()
+                                if (e is CancellationException) throw e
+                                Toast.makeText(vaultContext, "Selettore non disponibile", Toast.LENGTH_LONG).show()
+                            }
                         }
                     }
                 ) { Text(if (isExport) "Scegli dove salvare" else "Seleziona backup") }
@@ -1086,14 +1129,14 @@ fun SettingsScreen(
                         icon = Icons.Default.Upload,
                         title = "Esporta backup locale cifrato",
                         value = "Tutti i dati Room v6, protetti da password",
-                        onClick = { if (!vaultBusy) vaultMode = "export" }
+                        onClick = { if (!picker.busy) vaultMode = "export" }
                     )
                     HorizontalDivider(color = Color.White.copy(alpha = 0.04f), modifier = Modifier.padding(horizontal = 16.dp))
                     SettingsItemRow(
                         icon = Icons.Default.Download,
                         title = "Ripristina backup locale",
                         value = "Solo su un archivio vuoto, senza cancellazioni",
-                        onClick = { if (!vaultBusy) vaultMode = "import" }
+                        onClick = { if (!picker.busy) vaultMode = "import" }
                     )
                     HorizontalDivider(color = Color.White.copy(alpha = 0.04f), modifier = Modifier.padding(horizontal = 16.dp))
                     SettingsItemRow(

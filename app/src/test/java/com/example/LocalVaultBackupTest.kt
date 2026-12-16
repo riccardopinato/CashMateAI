@@ -18,7 +18,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.RandomAccessFile
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
@@ -108,11 +109,13 @@ class LocalVaultBackupTest {
                 sql.execSQL("INSERT INTO budgets (category, limitAmount) VALUES ('A', 12.25)")
             }
             val vault = LocalVaultBackup(source)
-            val file = ByteArrayOutputStream()
+            val file = File.createTempFile("vault", ".cmbackup", context.cacheDir)
             VaultExport.prepare(password.copyOf(), vault::exportEncrypted) { ready ->
-                ready.writeNew({ ByteArrayInputStream(byteArrayOf()) }, { file })
+                ready.writeNew({ file.inputStream() }) { write ->
+                    RandomAccessFile(file, "rw").use { write(it.channel) }
+                }
             }
-            val valid = file.toByteArray()
+            val valid = file.readBytes()
             LocalVaultBackup(target).restoreIfEmpty(password, valid)
             target.withTransaction {
                 val sql = target.openHelper.writableDatabase
@@ -135,12 +138,12 @@ class LocalVaultBackupTest {
             val error = runCatching {
                 VaultExport.prepare(password.copyOf(), vault::exportEncrypted) {
                     pickerCalls++
-                    file.reset()
+                    fail("Over-budget export must not open the picker")
                 }
             }.exceptionOrNull()
             assertTrue(error is IllegalArgumentException && error.message.orEmpty().contains("100.000"))
             assertEquals(0, pickerCalls)
-            assertArrayEquals(valid, file.toByteArray())
+            assertArrayEquals(valid, file.readBytes())
         } finally { source.close(); target.close() }
     }
 

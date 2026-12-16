@@ -1,6 +1,12 @@
 package com.example.data.local
 
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -80,7 +86,9 @@ class LocalVaultRowBudgetTest {
         val password = "test-password".toCharArray()
         VaultExport.prepare(password, { sent }) { ready ->
             assertTrue(password.all { it == '\u0000' })
-            ready.writeNew({ target.inputStream() }, { target.outputStream() })
+            ready.writeNew({ target.inputStream() }) { write ->
+                RandomAccessFile(target, "rw").use { write(it.channel) }
+            }
         }
         assertArrayEquals(sent, target.readBytes())
     }
@@ -94,10 +102,7 @@ class LocalVaultRowBudgetTest {
         VaultExport.prepare("test-password".toCharArray(), { byteArrayOf(9) }) { ready ->
             for (known in listOf(true, false)) {
                 val error = runCatching {
-                    ready.writeNew({ if (known) old.inputStream() else null }, {
-                        opens++
-                        old.outputStream()
-                    })
+                    ready.writeNew({ if (known) old.inputStream() else null }) { opens++ }
                 }.exceptionOrNull()
                 assertTrue(error is IllegalArgumentException)
                 checks++
@@ -106,5 +111,80 @@ class LocalVaultRowBudgetTest {
         assertEquals(2, checks)
         assertEquals(0, opens)
         assertArrayEquals(sentinel, old.readBytes())
+    }
+
+    @Test fun changingDestinationBetweenProbeAndOpenDoesNotOverwrite() = runBlocking {
+        val file = folder.newFile()
+        val sentinel = byteArrayOf(21, 22)
+        VaultExport.prepare("synthetic-vault".toCharArray(), { byteArrayOf(7) }) { ready ->
+            val failure = runCatching {
+                ready.writeNew({ file.inputStream() }) { write ->
+                    file.writeBytes(sentinel)
+                    RandomAccessFile(file, "rw").use { write(it.channel) }
+                }
+            }.exceptionOrNull()
+            assertTrue(failure is IllegalArgumentException)
+            assertArrayEquals(sentinel, file.readBytes())
+        }
+    }
+
+    @Test fun occupiedTargetAndIoFailureAreNeverReportedAsSaved() = runBlocking {
+        val file = folder.newFile()
+        VaultExport.prepare("synthetic-vault".toCharArray(), { byteArrayOf(7) }) { ready ->
+            RandomAccessFile(file, "rw").use { held ->
+                val lock = held.channel.lock()
+                try {
+                    val failure = runCatching {
+                        ready.writeNew({ file.inputStream() }) { write ->
+                            RandomAccessFile(file, "rw").use { write(it.channel) }
+                        }
+                    }.exceptionOrNull()
+                    assertTrue(failure is java.nio.channels.OverlappingFileLockException)
+                } finally { lock.release() }
+            }
+            val error = runCatching {
+                ready.writeNew({ file.inputStream() }) { throw IOException("offline") }
+            }.exceptionOrNull()
+            assertTrue(error is IOException)
+            assertEquals(0L, file.length())
+        }
+    }
+
+    @Test fun truncatedAlteredAppendedAndUnreadableReadbacksFailClosed() = runBlocking {
+        val payload = ByteArray(9000) { it.toByte() }
+        VaultExport.prepare("synthetic-vault".toCharArray(), { payload }) { ready ->
+            for (bad in listOf(null, payload.copyOf(8999), payload + 0, payload.copyOf().apply { this[8192]++ })) {
+                val file = folder.newFile()
+                var probe = true
+                val error = runCatching {
+                    ready.writeNew({
+                        if (probe) { probe = false; file.inputStream() } else bad?.let { ByteArrayInputStream(it) }
+                    }) { write -> RandomAccessFile(file, "rw").use { write(it.channel) } }
+                }.exceptionOrNull()
+                assertTrue(error is IllegalStateException)
+                assertArrayEquals(payload, file.readBytes())
+            }
+        }
+    }
+
+    @Test fun cancellationBeforeOrAfterEncryptionNeverLaunchesPickerAndWipesPassword() = runBlocking {
+        for (before in listOf(true, false)) {
+            val password = "synthetic-vault".toCharArray()
+            var encryptCalls = 0
+            var picks = 0
+            val job = launch(start = CoroutineStart.UNDISPATCHED) {
+                if (before) cancel()
+                VaultExport.prepare(password, {
+                    encryptCalls++
+                    cancel()
+                    byteArrayOf(1)
+                }) { picks++ }
+            }
+            job.join()
+            assertTrue(job.isCancelled)
+            assertEquals(if (before) 0 else 1, encryptCalls)
+            assertEquals(0, picks)
+            assertTrue(password.all { it == '\u0000' })
+        }
     }
 }
