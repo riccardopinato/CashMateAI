@@ -59,12 +59,12 @@ object LegacyDatabaseGuard {
         }
     }
 
-    private fun verifiedLiveWal(file: File): Boolean {
-        val session = live ?: return false
+    private fun activeSession(file: File): LiveWal? =
+        live?.takeIf { it.db.isOpen && it.db.path == file.absolutePath }
+
+    private fun verifiedLiveWal(wal: File, session: LiveWal): Boolean {
         val db = session.db
-        val wal = File("${file.path}-wal")
-        return db.isOpen && db.path == file.absolutePath && db.isWriteAheadLoggingEnabled &&
-            fileKey(file) == session.mainKey && fileKey(wal) == session.walKey &&
+        return db.isOpen && db.isWriteAheadLoggingEnabled &&
             wal.length() >= session.initialSize && walHeader(wal).contentEquals(session.header) &&
             db.version == 6 && db.isOpen
     }
@@ -76,7 +76,7 @@ object LegacyDatabaseGuard {
         return try {
             if (!file.exists()) {
                 // A missing main file with orphaned SQLite state is not a fresh install.
-                val active = live?.db?.let { it.isOpen && it.path == file.absolutePath } == true
+                val active = activeSession(file) != null
                 val orphan = listOf("-wal", "-shm", "-journal").any { File(file.path + it).exists() }
                 return if (active || orphan) {
                     "Archivio CashMate incompleto. Nessuna cancellazione eseguita."
@@ -94,7 +94,16 @@ object LegacyDatabaseGuard {
                     return "Database storico non riconosciuto. Nessuna cancellazione eseguita."
                 }
                 val version = ByteBuffer.wrap(header, 60, 4).order(ByteOrder.BIG_ENDIAN).int
-                if (version == 6 || (version == 0 && verifiedLiveWal(file))) null else {
+                val session = activeSession(file)
+                val wal = File("${file.path}-wal")
+                // A checkpoint can update page 1 and reset the WAL generation,
+                // but cannot justify a different file under a live handle.
+                // Do not query SQLite if either file has been replaced.
+                if (session != null &&
+                    (fileKey(file) != session.mainKey || fileKey(wal) != session.walKey)) {
+                    return "Archivio CashMate diverso dalla sessione aperta. Nessuna cancellazione eseguita."
+                }
+                if (version == 6 || (version == 0 && session != null && verifiedLiveWal(wal, session))) null else {
                     "È presente un database CashMate in versione $version, diverso da Room v6. " +
                     "Per proteggere i movimenti non sarà aperto né modificato finché non sarà verificata una migrazione. " +
                     "Non disinstallare l'app e non cancellarne i dati."
