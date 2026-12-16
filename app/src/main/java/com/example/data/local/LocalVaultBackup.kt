@@ -121,8 +121,7 @@ class LocalVaultBackup(private val database: AppDatabase) {
                 "Colonne del backup non valide"
             }
             val rows = entry.getJSONArray("rows")
-            totalRows += rows.length()
-            require(totalRows <= 100_000) { "Archivio fuori limite" }
+            totalRows = checkedRowTotal(totalRows, rows.length())
             for (j in 0 until rows.length()) {
                 val row = rows.getJSONArray(j)
                 require(row.length() == columns.size) { "Riga del backup incompleta" }
@@ -186,11 +185,13 @@ class LocalVaultBackup(private val database: AppDatabase) {
         val sqlite = database.openHelper.writableDatabase
         require(sqlite.version == schemaVersion) { "Solo database Room v6 supportati" }
         val tablesJson = JSONArray()
+        var totalRows = 0
         for (table in tables) {
             val columns = dbColumns(table)
             val rows = JSONArray()
             sqlite.query("SELECT * FROM \"$table\"").use { cursor ->
                 while (cursor.moveToNext()) {
+                    totalRows = checkedRowTotal(totalRows, 1)
                     val row = JSONArray()
                     for (col in columns.indices) {
                         when (cursor.getType(col)) {

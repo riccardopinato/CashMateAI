@@ -76,12 +76,14 @@ abstract class AppDatabase : RoomDatabase() {
 
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
+                INSTANCE?.let { return@synchronized it }
                 val instance = Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
                     "cashmate_database"
                 )
                 // No destructive fallback: older unknown schemas must fail safely until explicit migrations exist.
+                .addCallback(LegacyDatabaseGuard.roomSession)
                 .build()
                 INSTANCE = instance
                 instance
