@@ -2,8 +2,10 @@ package com.example
 
 import android.app.Activity
 import android.content.Intent
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.text.AnnotatedString
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -22,8 +24,12 @@ class VaultActivityResultTest {
 
     private fun startRestore(): Int {
         ui.onNodeWithText("Ripristina backup locale").performScrollTo().performClick()
-        ui.onNode(hasSetTextAction()).performTextInput("synthetic-vault")
-        ui.onNodeWithText("Seleziona backup").performClick()
+        // Exercise the real password field without opening a virtual keyboard
+        // or waiting for the focused cursor to become idle under Robolectric.
+        ui.onNode(hasSetTextAction()).performSemanticsAction(SemanticsActions.SetText) { setText ->
+            assertTrue(setText(AnnotatedString("synthetic-vault")))
+        }
+        ui.onNodeWithText("Seleziona backup").assertIsEnabled().performClick()
         val activity = ui.activity
         return ui.runOnIdle {
             val request = checkNotNull(shadowOf(activity).nextStartedActivityForResult)
