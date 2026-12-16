@@ -1,6 +1,11 @@
 package com.example
 
 import android.app.Activity
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.InternalComposeUiApi
+import androidx.compose.ui.platform.WindowRecomposerPolicy
+import androidx.compose.ui.platform.createLifecycleAwareWindowRecomposer
+import kotlinx.coroutines.Dispatchers
 import android.content.Intent
 import android.os.Looper
 import android.view.View
@@ -71,7 +76,15 @@ class VaultActivityResultTest {
         advance()
     }
 
+    @OptIn(ExperimentalComposeUiApi::class, InternalComposeUiApi::class)
     @Test fun cancelAfterRecreationReachesSettingsAndReleasesThePicker() {
+        // Keep splash delays on the same virtual clock as the Activity.
+        WindowRecomposerPolicy.withFactory({ view ->
+            view.createLifecycleAwareWindowRecomposer(Dispatchers.Main.immediate)
+        }) { verifyRestorePicker() }
+    }
+
+    private fun verifyRestorePicker() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         try {
             val old = controller.get()
