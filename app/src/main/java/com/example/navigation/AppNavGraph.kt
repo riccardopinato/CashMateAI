@@ -8,6 +8,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -38,8 +39,10 @@ fun AppNavGraph(
     val navController = rememberNavController()
 
     // Local onboarding / authentication selector states
-    var showSplash by remember { mutableStateOf(true) }
-    var showOnboarding by remember { mutableStateOf(true) }
+    // Reattach the active route and its document pickers on recreation.
+    // Save only these UI flags, never credentials, vault data or login state.
+    var showSplash by rememberSaveable { mutableStateOf(true) }
+    var showOnboarding by rememberSaveable { mutableStateOf(true) }
     var currentAuthScreen by remember { mutableStateOf("login") } // login or register
 
     if (showSplash) {
