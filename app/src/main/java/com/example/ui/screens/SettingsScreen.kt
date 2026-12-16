@@ -6,6 +6,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import com.example.data.local.AppDatabase
 import com.example.data.local.LocalVaultBackup
+import com.example.data.local.VaultExport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -83,29 +85,34 @@ fun SettingsScreen(
     var vaultMode by remember { mutableStateOf<String?>(null) }
     var vaultPassword by remember { mutableStateOf("") }
     var vaultPendingPassphrase by remember { mutableStateOf<CharArray?>(null) }
+    var pendingExport by remember { mutableStateOf<VaultExport?>(null) }
     var vaultBusy by remember { mutableStateOf(false) }
     val vaultExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
-        val password = vaultPendingPassphrase
-        vaultPendingPassphrase = null
-        if (uri == null || password == null) {
-            password?.fill('\u0000')
+        val prepared = pendingExport
+        pendingExport = null
+        if (uri == null || prepared == null) {
+            vaultBusy = false
+            if (uri != null) {
+                Toast.makeText(vaultContext, "Backup interrotto: ripeti l’esportazione.", Toast.LENGTH_LONG).show()
+            }
         } else {
-            vaultBusy = true
             vaultScope.launch {
                 try {
                     withContext(Dispatchers.IO) {
-                        val encrypted = vault.exportEncrypted(password)
-                        requireNotNull(vaultContext.contentResolver.openOutputStream(uri, "w")) {
-                            "Impossibile aprire il file di destinazione"
-                        }.use { it.write(encrypted) }
+                        val resolver = vaultContext.contentResolver
+                        prepared.writeNew(
+                            read = { resolver.openInputStream(uri) },
+                            write = { resolver.openOutputStream(uri, "w") }
+                        )
                     }
                     Toast.makeText(vaultContext, "Backup locale cifrato salvato. Conserva la password.", Toast.LENGTH_LONG).show()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Toast.makeText(vaultContext, e.message ?: "Esportazione non riuscita", Toast.LENGTH_LONG).show()
                 } finally {
-                    password.fill('\u0000')
                     vaultBusy = false
                 }
             }
@@ -165,12 +172,29 @@ fun SettingsScreen(
                 Button(
                     enabled = !vaultBusy && vaultPassword.length >= 12,
                     onClick = {
-                        vaultPendingPassphrase?.fill('\u0000')
-                        vaultPendingPassphrase = vaultPassword.toCharArray()
+                        val password = vaultPassword.toCharArray()
                         vaultPassword = ""
                         vaultMode = null
-                        if (isExport) vaultExportLauncher.launch("CashMateAI-Backup.cmbackup")
-                        else vaultImportLauncher.launch(arrayOf("*/*"))
+                        if (isExport) {
+                            vaultBusy = true
+                            vaultScope.launch {
+                                try {
+                                    VaultExport.prepare(password, vault::exportEncrypted) { prepared ->
+                                        pendingExport = prepared
+                                        vaultExportLauncher.launch("CashMateAI-Backup.cmbackup")
+                                    }
+                                } catch (e: Exception) {
+                                    pendingExport = null
+                                    vaultBusy = false
+                                    if (e is CancellationException) throw e
+                                    Toast.makeText(vaultContext, e.message ?: "Esportazione non riuscita", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        } else {
+                            vaultPendingPassphrase?.fill('\u0000')
+                            vaultPendingPassphrase = password
+                            vaultImportLauncher.launch(arrayOf("*/*"))
+                        }
                     }
                 ) { Text(if (isExport) "Scegli dove salvare" else "Seleziona backup") }
             },
