@@ -2,69 +2,94 @@ package com.example
 
 import android.app.Activity
 import android.content.Intent
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
+import androidx.core.view.descendants
+import java.time.Duration
 import org.junit.Assert.*
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 
-/** Real Activity, navigation, Compose launchers and registry. Only the picker result is synthetic. */
+/** Exercise MainActivity, the production screens, launcher and registry with a cancelled result. */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [35], qualifiers = "w412dp-h915dp-xxhdpi")
 class VaultActivityResultTest {
-    @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+    // Drive only the visible Compose window. Espresso's global idling check
+    // can time out while Robolectric hosts the separate password dialog.
+    private fun advance() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
 
-    private fun startRestore(): Int {
-        ui.onNodeWithText("Ripristina backup locale").performScrollTo().performClick()
-        // Exercise the real password field without opening a virtual keyboard
-        // or waiting for the focused cursor to become idle under Robolectric.
-        ui.onNode(hasSetTextAction()).performSemanticsAction(SemanticsActions.SetText) { setText ->
-            assertTrue(setText(AnnotatedString("synthetic-vault")))
+    private fun find(view: View, matches: (SemanticsNode) -> Boolean): SemanticsNode {
+        fun search(node: SemanticsNode): SemanticsNode? {
+            if (matches(node)) return node
+            return node.children.firstNotNullOfOrNull(::search)
         }
-        ui.onNodeWithText("Seleziona backup").assertIsEnabled().performClick()
-        val activity = ui.activity
-        return ui.runOnIdle {
-            val request = checkNotNull(shadowOf(activity).nextStartedActivityForResult)
-            assertEquals(Intent.ACTION_OPEN_DOCUMENT, request.intent.action)
-            request.requestCode
+        repeat(50) {
+            val roots = (view as ViewGroup).descendants.filterIsInstance<ViewRootForTest>()
+            roots.firstNotNullOfOrNull { search(it.semanticsOwner.rootSemanticsNode) }?.let { return it }
+            advance()
         }
+        error("Compose control absent after 5 s of virtual time")
     }
 
-    private fun cancel(requestCode: Int) {
-        ui.activityRule.scenario.onActivity { activity ->
-            assertTrue(activity.activityResultRegistry.dispatchResult(
-                requestCode, Activity.RESULT_CANCELED, null
-            ))
+    private fun click(view: View, label: String) {
+        val item = find(view) { node ->
+            node.config.contains(SemanticsActions.OnClick) &&
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true
         }
-        ui.waitForIdle()
+        assertFalse(label, item.config.contains(SemanticsProperties.Disabled))
+        assertTrue(label, item.config[SemanticsActions.OnClick].action!!.invoke())
+        advance()
+    }
+
+    private fun startRestore(activity: MainActivity): Int {
+        click(activity.window.decorView, "Ripristina backup locale")
+        val dialog = checkNotNull(ShadowDialog.getLatestDialog())
+        assertTrue(dialog.isShowing)
+        val view = checkNotNull(dialog.window).decorView
+        val field = find(view) { it.config.contains(SemanticsActions.SetText) }
+        assertTrue(field.config[SemanticsActions.SetText].action!!.invoke(AnnotatedString("synthetic-vault")))
+        advance()
+        click(view, "Seleziona backup")
+        val request = checkNotNull(shadowOf(activity).nextStartedActivityForResult)
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT, request.intent.action)
+        return request.requestCode
+    }
+
+    private fun cancel(activity: MainActivity, code: Int) {
+        assertTrue(activity.activityResultRegistry.dispatchResult(code, Activity.RESULT_CANCELED, null))
+        advance()
     }
 
     @Test fun cancelAfterRecreationReachesSettingsAndReleasesThePicker() {
-        ui.mainClock.advanceTimeBy(3_000)
-        ui.onNodeWithText("Salta").performClick()
-        ui.onNodeWithTag("offline_login_button").performClick()
-        ui.onNodeWithText("Impostazioni").performClick()
-        val first = startRestore()
-        val old = ui.activity
-        ui.activityRule.scenario.recreate()
-        assertNotSame(old, ui.activity)
-        // The restored request must block another launch until its own result.
-        ui.onNodeWithText("Ripristina backup locale").performScrollTo().performClick()
-        ui.onNodeWithText("Seleziona backup").assertDoesNotExist()
-
-        // Dispatch using the code actually issued before recreation. A pending
-        // result alone is not success: the Settings callback must clear busy.
-        cancel(first)
-        ui.onNodeWithText("Salta").assertDoesNotExist()
-        ui.onNodeWithText("Ripristina backup locale").assertExists()
-        cancel(startRestore())
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val old = controller.get()
+            click(old.window.decorView, "Salta")
+            click(old.window.decorView, "Continua sul dispositivo (offline)")
+            click(old.window.decorView, "Impostazioni")
+            val first = startRestore(old)
+            controller.recreate()
+            val fresh = controller.get()
+            assertNotSame(old, fresh)
+            // Reach Settings directly without dismissing onboarding again.
+            // Another request must be blocked until the first callback arrives.
+            click(fresh.window.decorView, "Ripristina backup locale")
+            assertFalse(ShadowDialog.getLatestDialog()?.isShowing == true)
+            cancel(fresh, first)
+            cancel(fresh, startRestore(fresh))
+        } finally {
+            controller.pause().stop().destroy()
+        }
     }
 }
